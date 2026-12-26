@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import re
@@ -97,6 +99,36 @@ def get_kernel_status(kaggle_cmd: str, kernel_id: str) -> str:
     return parse_kernel_status(raw)
 
 
+def list_submissions(kaggle_cmd: str, competition_slug: str) -> dict[str, dict[str, str]] | None:
+    """Your newest submissions to a competition, keyed by submission. None if the list can't be read.
+
+    Columns are looked up by name: kaggle 2.x puts a ``ref`` column in front of the ones that
+    1.x prints. Submissions without a ``ref`` are told apart by file name and date.
+    """
+    result = subprocess.run(
+        [kaggle_cmd, "competitions", "submissions", "-c", competition_slug, "--csv"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        print(f"Could not list submissions: {(result.stderr or result.stdout).strip()[-300:]}")
+        return None
+    text = result.stdout
+    start = re.search(r"^(ref,)?fileName,", text, re.M)
+    if not start:
+        # "No submissions found" is the normal answer before the first submission.
+        if "no submissions" in text.lower():
+            return {}
+        print(f"Unexpected output from kaggle: {text.strip()[-300:]}")
+        return None
+    rows = csv.DictReader(io.StringIO(text[start.start():]))
+    return {r.get("ref") or f"{r.get('fileName')} {r.get('date')}": r for r in rows}
+
+
+def submission_state(row: dict[str, str]) -> str:
+    """'complete', 'error' or 'pending', from either 'complete' or 'SubmissionStatus.COMPLETE'."""
+    return (row.get("status") or "").rsplit(".", 1)[-1].strip().lower()
+
+
 def wait_and_record_score(
     kaggle_cmd: str,
     competition_slug: str,
@@ -115,33 +147,34 @@ def wait_and_record_score(
     print("Please submit via browser now. This step will wait up to 2 hours.")
     notify_discord(f"⚡ **W&B sync完了！ブラウザで提出してください**\nCompetition: `{competition_slug}`")
 
-    def get_submissions():
-        result = subprocess.run(
-            [kaggle_cmd, "competitions", "submissions", "list",
-             "-c", competition_slug, "--csv"],
-            capture_output=True, text=True,
-        )
-        return [l for l in result.stdout.splitlines() if l.strip()][1:]  # skip header
+    for _ in range(3):  # without this list an old submission would look new
+        before = list_submissions(kaggle_cmd, competition_slug)
+        if before is not None:
+            break
+        time.sleep(poll_interval)
+    if before is None:
+        print("Skipping W&B score recording.")
+        return
+    print(f"Submissions listed now: {len(before)}")
 
-    before_count = len(get_submissions())
-    print(f"Current submission count: {before_count}")
-
+    # A list shows only the newest submissions (20 by default), so its length stops
+    # growing; a new submission is one that was not listed before.
     score = None
     for i in range(1, max_attempts + 1):
         time.sleep(poll_interval)
-        lines = get_submissions()
-        if len(lines) > before_count:
-            for line in lines:
-                parts = line.split(",")
-                if len(parts) >= 5:
-                    status = parts[3].strip().lower()
-                    pub_score = parts[4].strip()
-                    if status == "complete" and pub_score not in ("", "None", "none"):
-                        score = pub_score
-                        break
-            if score:
-                print(f"New submission detected! publicScore={score}")
+        new = {k: r for k, r in (list_submissions(kaggle_cmd, competition_slug) or {}).items()
+               if k not in before}
+        for key, row in new.items():
+            pub_score = (row.get("publicScore") or "").strip()
+            if submission_state(row) == "complete" and pub_score.lower() not in ("", "none"):
+                score = pub_score
                 break
+            if submission_state(row) == "error":
+                print(f"Submission {row.get('fileName')} failed on Kaggle. Still waiting for another one.")
+                before[key] = row
+        if score:
+            print(f"New submission detected! publicScore={score}")
+            break
         print(f"Attempt {i}/{max_attempts}: waiting for submission...")
 
     if not score:
